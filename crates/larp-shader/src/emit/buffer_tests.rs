@@ -1150,6 +1150,61 @@ mod gpu {
         }
     }
 
+    /// RADV's own f32 to f16 conversions give the bits the translator spells out ([`rdna::F16`];
+    /// every f32 was compared once, tic-ce22: this samples each exponent and the ties).
+    #[test]
+    fn host_f16_rounding_is_the_consoles_on_radv() {
+        use super::super::rdna;
+        let Ok(host) = device(false) else { panic!("no SM 6.6 device") };
+        // SAFETY: plain queries of a live device.
+        let name = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            String::from_utf16_lossy(&adapter.GetDesc1().unwrap().Description)
+        };
+        if !name.contains("RADV") {
+            eprintln!("not RADV ({}); skipped", name.trim_end_matches('\0'));
+            return;
+        }
+        let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
+        let store = [
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 2, // buffer_store_dword v4, v2, s[8:11] offen
+        ];
+        let nearest = vop1(0x0A, 4, vgpr(1)); // v_cvt_f16_f32 v4, v1
+        let toward_zero = vop2(0x2F, 4, 256 + 1, 1); // v_cvt_pkrtz_b16_f32 v4, v1, v1
+        // The lane gives an f32's top six bits, the case the rest.
+        let low = [0, 1, 0xFFF, 0x1000, 0x1001, 0x1FFF, 0x2FFF, 0x3000, 0x3001, 0x7FFF];
+        let cases: Vec<[u32; 4]> =
+            (0..2048u32).flat_map(|b| low.map(|l| [b << 15 | l, 0, 0, 0])).collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (what, convert) in [("to nearest even", nearest), ("toward zero", toward_zero)] {
+            let mut body = vec![
+                vop2(0x1A, 2, 128 + 2, 0),  // v_lshlrev_b32 v2, 2, v0
+                vop2(0x1A, 3, 128 + 26, 0), // v_lshlrev_b32 v3, 26, v0
+                vop2(0x25, 1, 0, 3),        // v_add_nc_u32 v1, s0, v3
+                vop1(0x01, 4, 128),         // v_mov_b32 v4, 0
+                convert,
+            ];
+            body.extend(store);
+            let [host_form, spelled_out] = [rdna::F16, 0].map(|bits| {
+                let prev = lower::TEST_RDNA.replace(Some(bits));
+                let shader = build_cs_with(&body, false, 64, false);
+                lower::TEST_RDNA.set(prev);
+                shader
+            });
+            assert_ne!(host_form.dxil, spelled_out.dxil, "{what}: one translation for both");
+            let run = |s| run_dwords(&host, s, &cases, None, 64).unwrap();
+            let (got, want) = (run(&host_form), run(&spelled_out));
+            assert_eq!(got.len(), 64 * cases.len());
+            assert!(want.iter().any(|&w| w != 0), "{what}: the shader wrote nothing");
+            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                let f = (i as u32 % 64) << 26 | cases[i / 64][0];
+                assert_eq!(got, want, "{what}: {f:#010x} gives {got:#010x}, want {want:#010x}");
+            }
+        }
+    }
+
     /// `host_amd()` keeps `norm_quotient` while `!host_amd()` switches to the
     /// smaller 2-FMA Newton-Raphson sequence (#240).
     #[test]

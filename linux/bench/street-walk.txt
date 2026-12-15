@@ -1,0 +1,15 @@
+# Street at night: walk and turn the camera. Run with --save <a save frozen
+# on a street>; traffic differs between runs, so repeat it. See tic-8364.
+0s only
+23s press A every 3s until world
+world+25s press DOWN
+world+28s shot
+world+30s measure
+world+45s stick l 0 1
+world+50s look 90 0
+world+55s look 90 0
+world+60s look 90 0
+world+65s look 90 0
+world+70s stick l 0 0
+world+71s shot
+world+72s quit

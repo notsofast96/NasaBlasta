@@ -2,7 +2,7 @@
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! its own. `LARP_RUN_NOTE` keeps a line of its own over the last one.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -16,6 +16,11 @@
 
 mod font;
 pub mod perf;
+
+/// The legend's dot ([`font::DOT`]).
+pub(crate) const fn font_dot() -> char {
+    font::DOT
+}
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -63,6 +68,10 @@ pub enum Band {
     /// scale). The row is three pixels higher than the bar. Its spans are
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+    /// A graph three rows high of lines, one a series: its colour and its
+    /// values, oldest first, the newest against the right margin (255 the
+    /// graph's height). Its spans are not drawn.
+    Lines(Vec<([u8; 3], Vec<u8>)>),
 }
 
 /// Text at a column of the panel's grid.
@@ -95,9 +104,11 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The bottom left corner: the dev console (`larp_hle::devcon`).
+    Console = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Console];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -118,7 +129,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -249,24 +260,85 @@ pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
 
+/// Shows `panel` in the bottom left corner (the dev console) from the next present on.
+pub fn show_console(panel: Panel) {
+    put(Place::Console, panel);
+}
+
+/// Shows no dev console from the next present on.
+pub fn hide_console() {
+    take_away(Place::Console);
+}
+
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
+/// place of the one shown there, under the run's note if there is one.
 pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+    put(Place::Top, match note() {
+        Some(text) => noted(text, panel),
+        None => panel,
+    });
 }
 
-/// Shows no panel at the top from the next present on.
+/// Shows no panel at the top from the next present on, but the run's note.
 pub(crate) fn hide_top() {
-    take_away(Place::Top);
+    match note() {
+        Some(text) => put(Place::Top, noted(text, Panel { columns: 0, rows: Vec::new() })),
+        None => take_away(Place::Top),
+    }
+}
+
+/// `LARP_RUN_NOTE`: what this run is, for whoever watches it.
+fn note() -> Option<&'static str> {
+    static NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NOTE.get_or_init(|| std::env::var("LARP_RUN_NOTE").ok().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()))
+        .as_deref()
+}
+
+/// `panel` under the lines of `text`, each in the middle.
+fn noted(text: &str, panel: Panel) -> Panel {
+    const MOST: usize = 90;
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().expect("never empty");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= MOST {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_owned());
+        }
+    }
+    let width = |l: &String| larp_core::i18n::display_width(l) as u16;
+    let columns = lines.iter().map(width).max().unwrap_or(0).max(panel.columns);
+    let mut rows: Vec<Row> = lines
+        .into_iter()
+        .map(|text| Row {
+            band: Band::Plain,
+            spans: vec![Span { column: (columns - width(&text)) / 2, text, tone: Tone::Heading }],
+        })
+        .collect();
+    let aside = (columns - panel.columns) / 2;
+    rows.extend(panel.rows.into_iter().map(|mut row| {
+        row.spans.iter_mut().for_each(|s| s.column += aside);
+        row
+    }));
+    Panel { columns, rows }
 }
 
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+        if note().is_some() && !SLOTS[Place::Top as usize].shown.load(Ordering::Acquire) {
+            hide_top();
+        }
+    });
     SHOWN.load(Ordering::Acquire)
 }
 
@@ -336,6 +408,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Lines(_) => 3 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Plain | Band::Selected => look.row,
     }
@@ -431,6 +504,28 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
+            Band::Lines(series) => {
+                let (left, right) = (look.margin, w - look.margin);
+                let base = y + rh - 1;
+                fill(px(left), px(base), px(right), y1, RULE);
+                for (colour, values) in series {
+                    let shown = values.len().min(((right - left) / 3) as usize);
+                    let mut x = right - shown as u32 * 3;
+                    let mut last: Option<u32> = None;
+                    for &v in &values[values.len() - shown..] {
+                        let at = base - 1 - u32::from(v) * (rh - 3) / 255;
+                        let (top, bottom) = match last {
+                            Some(l) => (at.min(l), at.max(l) + 1),
+                            None => (at, at + 1),
+                        };
+                        fill(px(x), px(top), px(x + 3), px(bottom).max(px(top) + one), *colour);
+                        last = Some(at);
+                        x += 3;
+                    }
+                }
+                y += rh;
+                continue;
+            }
             Band::Meter { parts, mark, thick } => {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
@@ -479,7 +574,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 col += cw;
                 continue;
             }
-            if c.is_ascii() {
+            if c.is_ascii() || c == font::DOT {
                 let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
                 // The picture's pixels for one of the glyph's.
@@ -1095,7 +1190,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1164,7 +1259,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Console => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1245,6 +1340,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::corner().position(width, height, f.Width, f.Height, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Console => super::Corner::BottomLeft.position(width, height, f.Width, f.Height, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1288,6 +1384,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::corner().position(width, height, f.Width, f.Height, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Console => super::Corner::BottomLeft.position(width, height, f.Width, f.Height, inset),
         };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
@@ -1329,5 +1426,35 @@ mod corner_tests {
         assert_eq!(Corner::BottomRight.position(w, h, pw, ph, inset), (1604, 884));
         // Tight output saturates safely at 0 without underflow.
         assert_eq!(Corner::BottomRight.position(200, 100, 300, 180, 16), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    fn progress() -> Panel {
+        Panel {
+            columns: 40,
+            rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: "Compiling".into(), tone: Tone::Text }] }],
+        }
+    }
+
+    #[test]
+    fn a_note_stands_over_the_panel_in_its_middle() {
+        let p = noted("Test 3/8", progress());
+        assert_eq!((p.columns, p.rows.len()), (40, 2));
+        assert_eq!((p.rows[0].spans[0].column, p.rows[0].spans[0].text.as_str()), (16, "Test 3/8"));
+        assert_eq!(p.rows[1], progress().rows[0]);
+    }
+
+    #[test]
+    fn a_long_note_breaks_between_words_and_widens_the_panel() {
+        let text = "word ".repeat(30);
+        let p = noted(&text, progress());
+        assert_eq!(p.rows.len(), 3);
+        assert!(p.columns > 40 && p.columns <= 90);
+        let last = p.rows.last().unwrap().spans[0].column;
+        assert_eq!(last, (p.columns - 40) / 2);
     }
 }

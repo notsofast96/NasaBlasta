@@ -135,7 +135,93 @@ fn times_init(on: &OnceLock<bool>) -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || by_group()
+}
+
+/// Group timing (`crate::groups`; the dev console's `timing`, `tic-cf3b`):
+/// marks only where the work's group changes, in the lists begun in one
+/// frame of [`SAMPLE_EVERY`], summed by group for the performance panel.
+static BY_GROUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns group timing on or off (not with `LARP_CARD_TIMES`, which times everything).
+pub fn set_by_group(on: bool) {
+    BY_GROUP.store(on && !times(), Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn by_group() -> bool {
+    BY_GROUP.load(Ordering::Relaxed)
+}
+
+/// One frame in this many is timed by group: odd, so that a group the
+/// console runs every second or fourth frame is not always or never timed.
+const SAMPLE_EVERY: u64 = 7;
+/// Frames presented, and those of them timed, since the last publication.
+static GROUP_FRAME: AtomicU64 = AtomicU64::new(0);
+static GROUP_SAMPLED: AtomicU64 = AtomicU64::new(0);
+/// Card nanoseconds by group since the last publication.
+static GROUP_NS: [AtomicU64; crate::groups::COUNT] = [const { AtomicU64::new(0) }; crate::groups::COUNT];
+
+fn sampled() -> bool {
+    GROUP_FRAME.load(Ordering::Relaxed) % SAMPLE_EVERY == 0
+}
+
+/// Before work of group `group` is recorded into `list` (group timing).
+#[inline(always)]
+pub(crate) fn group(list: &HostList, group: u8) {
+    let g = &crate::groups::GROUPS[usize::from(group)];
+    mark(list, 0x1000 + u64::from(group) * 2, || Cow::Borrowed(g.key));
+}
+
+/// At each frame presented, with group timing on: once a second, each
+/// group's card time a timed frame goes to `crate::groups`.
+fn group_frame() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if GROUP_FRAME.fetch_add(1, Ordering::Relaxed) % SAMPLE_EVERY == 0 {
+        GROUP_SAMPLED.fetch_add(1, Ordering::Relaxed);
+    }
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *last.get_or_insert(now);
+    if now.duration_since(since) < std::time::Duration::from_secs(1) {
+        return;
+    }
+    *last = Some(now);
+    let frames = GROUP_SAMPLED.swap(0, Ordering::Relaxed).max(1) as f64;
+    let ms: [f64; crate::groups::COUNT] =
+        std::array::from_fn(|i| GROUP_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    crate::groups::set_times(&ms);
+    static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+    if PUBLISHED.fetch_add(1, Ordering::Relaxed) % 5 == 0 {
+        let parts: Vec<String> = crate::groups::GROUPS
+            .iter()
+            .zip(ms)
+            .filter(|(_, ms)| *ms >= 0.01)
+            .map(|(g, ms)| format!("{} {ms:.2}", g.key))
+            .collect();
+        tracing::info!(
+            "card time by group (dev console timing), ms a timed frame over {frames:.0}: all {:.2}; {}",
+            ms.iter().sum::<f64>(),
+            parts.join(", ")
+        );
+    }
+}
+
+/// Adds a landed list's stretches to the groups' card time (group timing).
+fn sum_groups(queue: usize, marks: &[Mark], t: &[u64]) {
+    static HZ: [OnceLock<u64>; 2] = [const { OnceLock::new() }; 2];
+    let hz = *HZ[queue].get_or_init(|| crate::host::host().and_then(|h| h.queue_clock(queue)).map_or(0, |(_, hz)| hz));
+    if hz == 0 {
+        return;
+    }
+    for (k, mark) in marks.iter().enumerate() {
+        let ticks = t[k + 1].saturating_sub(t[k]);
+        let group = match mark.name.as_ref() {
+            START | AFTER_UPSCALER => crate::groups::OTHER,
+            name => crate::groups::GROUPS.iter().position(|g| g.key == name).map_or(crate::groups::OURS, |i| i as u8),
+        };
+        GROUP_NS[usize::from(group)].fetch_add((u128::from(ticks) * 1_000_000_000 / u128::from(hz)) as u64, Ordering::Relaxed);
+    }
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -163,6 +249,8 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+    } else if by_group() {
+        group_frame();
     }
 }
 
@@ -302,6 +390,11 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if by_group() {
+        let g = if name == START || name == AFTER_UPSCALER { crate::groups::OTHER } else { crate::groups::OURS };
+        group(list, g);
+        return;
+    }
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
@@ -316,7 +409,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = times() || larp_tracy::connected() || (by_group() && sampled());
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -437,7 +530,7 @@ fn return_spare(layers: Vec<Layer>) {
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected() || (by_group() && sampled())) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -674,7 +767,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if by_group() {
+        sum_groups(queue, &m.marks, t);
+    } else if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -948,6 +1043,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    write_all(&all, frames);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -969,6 +1065,7 @@ pub(crate) fn report() {
     );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
+    crate::list::thin_report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(
@@ -976,6 +1073,29 @@ pub(crate) fn report() {
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
+    }
+}
+
+/// `LARP_CARD_TIMES_ALL=<file>`: every kind of each report, not the heaviest
+/// forty, appended as tab-separated lines (report, its unix seconds, frames,
+/// ms a frame, stretches a frame, longest ms, name) (`tic-8311`).
+fn write_all(all: &[(f64, f64, f64, String)], frames: f64) {
+    use std::io::Write;
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static REPORT: AtomicU64 = AtomicU64::new(0);
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("LARP_CARD_TIMES_ALL").filter(|p| !p.is_empty()).map(Into::into))
+    else {
+        return;
+    };
+    let report = REPORT.fetch_add(1, Ordering::Relaxed);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let mut text = String::new();
+    for (ms, n, longest, name) in all {
+        text.push_str(&format!("{report}\t{secs:.1}\t{frames:.0}\t{ms:.4}\t{n:.2}\t{longest:.4}\t{name}\n"));
+    }
+    let wrote = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = wrote {
+        tracing::warn!("LARP_CARD_TIMES_ALL: {}: {e}", path.display());
     }
 }
 

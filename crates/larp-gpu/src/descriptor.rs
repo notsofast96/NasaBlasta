@@ -1182,6 +1182,14 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // A view made straight into a persistent table in a rewrite.
+    crate::tablefill::will_write(handle, 1);
+    write_words_in_table(handle, i, generation, carried);
+}
+
+/// [`write_words`] with the persistent table's lock taken by the caller,
+/// before any host slot lock.
+fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1221,7 +1229,7 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 1024;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -1605,9 +1613,12 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A persistent table's lock, if this is one's slot in a rewrite, before
+    // the host heap's lock below, not under it.
+    crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
-        write_words(handle, i, generation, Some(carried));
+        write_words_in_table(handle, i, generation, Some(carried));
     });
     crate::texevents::slot_written(handle);
 }
@@ -1704,6 +1715,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        // Before the first slot changes (`crate::list::thin`).
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);

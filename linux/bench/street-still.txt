@@ -1,0 +1,9 @@
+# Street corner at night, where the GPU is the limit: stand still. Run with
+# --save <a save frozen on a street>; see tic-8364.
+0s only
+23s press A every 3s until world
+world+25s press DOWN
+world+28s shot
+world+30s measure
+world+60s shot
+world+61s quit

@@ -78,6 +78,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_PRIORITY",
     "LARP_AMBIENT_RED_SCRUB",
     "LARP_WARM_MANIFEST",
+    "LARP_INLINE_SMALL_COPIES",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_DEFER_LISTS",
+    "LARP_FEED_SHARDS",
+    "LARP_HEAP_SCATTER",
+    "LARP_HEAP_EARLY",
+    "LARP_TRY",
+    "LARP_TURN_FILE",
+    "LARP_PIN_THREADS",
+    "LARP_WAITLOG",
+    "LARP_THIN_THREADS",
+    "LARP_THIN_PRIORITY",
+    "LARP_THIN_CORES",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_DATA_DIR",
+    "LARP_RADV_TRANSFER_QUEUE",
+    "LARP_SKIP_INTRO",
+    "LARP_RUN_NOTE",
+    "LARP_CONTROLS_INI",
     "LARP_INPUT_SCRIPT",
     "LARP_CORES",
     "LARP_CORES_BG",
@@ -547,6 +567,9 @@ struct Parts {
     /// The translation's settings ([`translation_settings`]); its sources
     /// and the package version are in [`Parts::exe`].
     translation: [u8; 32],
+    /// The screen effects left out (`crate::shader_cache::postfx_asked`): the
+    /// settings file gives them, not the environment.
+    postfx: larp_shader::emit::Strips,
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
@@ -572,6 +595,7 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
+        part(&[self.postfx.dof, self.postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
@@ -604,6 +628,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
+        postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
@@ -743,6 +768,7 @@ mod tests {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
             exe: [1; 32],
             translation: [2; 32],
+            postfx: Default::default(),
             diagnostics: false,
             replacements: [3; 32],
             driver: Some(61664),
@@ -755,10 +781,12 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 14] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
+            ("depth of field left out", |p| p.postfx.dof = true),
+            ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),

@@ -86,3 +86,14 @@ Thumbs.db
 # Python bytecode
 __pycache__/
 *.pyc
+
+# BEGIN ARBITE GITIGNORE
+# Runtime state arbite writes beside the tickets: coordination claims/attempts/
+# receipts/events/artifacts, scratch payloads, per-ticket narration streams, and
+# any sqlite store (sidecars included). Tickets, agent scratchpads and the plans
+# are the development record and stay committed; these are local evidence.
+/.arbite/coordination/
+/.arbite/scratch/
+/.arbite/streams/
+/.arbite/arbite.db*
+# END ARBITE GITIGNORE

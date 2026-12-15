@@ -64,6 +64,10 @@ const NAMES: [&str; CALLS] = [
     "blocking waits for a frame event",
 ];
 
+/// The same as `crate::waitlog` writes them.
+const SPANS: [&str; CALLS] =
+    ["in-execute", "in-signal", "in-queue-wait", "in-present", "in-event-poll", "in-event-wait"];
+
 /// Something the title's threads do in a frame, placed in the frame by
 /// when it happens ([`happened`]).
 #[derive(Clone, Copy)]
@@ -117,12 +121,12 @@ thread_local! {
 }
 
 /// A call being timed ([`call`]).
-pub(crate) struct Timed(Option<(Call, Instant)>);
+pub(crate) struct Timed(Option<(Call, Instant, i64)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !(crate::cardzones::times() || crate::waitlog::active()) || INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -130,13 +134,14 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    Timed(Some((what, Instant::now(), crate::waitlog::now())))
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        let Some((what, since)) = self.0 else { return };
+        let Some((what, since, from)) = self.0 else { return };
         INSIDE.set(false);
+        crate::waitlog::note(SPANS[what as usize], 0, from);
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);

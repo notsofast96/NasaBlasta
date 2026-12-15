@@ -281,7 +281,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::DepthOfField | Target::HeatHaze => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -327,6 +327,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::DepthOfField => larp_gpu::shader_cache::ask_depth_of_field(value == Some(1.0)),
+        Target::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
@@ -380,7 +382,13 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::Fov(_)
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -612,6 +620,54 @@ pub fn load(path: PathBuf) {
     }
 }
 
+/// Changes option `key` to `value` as the menu does.
+pub(crate) fn choose(key: &str, value: &str) -> Result<(), String> {
+    let mut state = state();
+    let s = state.as_mut().ok_or("no settings are loaded")?;
+    let o = s.opts.iter().position(|o| o.def.key == key).ok_or("no such option")?;
+    let pick = parse(s.opts[o].def, value).ok_or_else(|| format!("not one of {}", file::values(s.opts[o].def)))?;
+    if s.opts[o].env.is_some() {
+        return Err("fixed by the environment for this run".to_owned());
+    }
+    if pick == s.opts[o].wanted {
+        return Ok(());
+    }
+    menu::change(s, o, pick);
+    Ok(())
+}
+
+/// Every option's key and its file value (`default`: the title's or the
+/// layer's own), but those an environment variable sets, for the dev
+/// console's profiles (`crate::devcon`).
+pub(crate) fn wanted_values() -> Vec<(&'static str, String)> {
+    let state = state();
+    let Some(s) = state.as_ref() else { return Vec::new() };
+    s.opts
+        .iter()
+        .filter(|o| o.env.is_none())
+        .map(|o| (o.def.key, o.wanted.map_or_else(|| "default".to_owned(), |i| o.def.choices[i].text.to_owned())))
+        .collect()
+}
+
+/// Option `key`'s value as it stands and the values it takes.
+pub(crate) fn describe(key: &str) -> Option<(String, String)> {
+    let state = state();
+    let s = state.as_ref()?;
+    let o = s.opts.iter().find(|o| o.def.key == key)?;
+    Some((o.text(o.wanted), file::values(o.def)))
+}
+
+/// The options' keys.
+pub(crate) fn keys() -> Vec<&'static str> {
+    let state = state();
+    state.as_ref().map(|s| s.opts.iter().map(|o| o.def.key).collect()).unwrap_or_default()
+}
+
+/// The folder the settings file is in.
+pub(crate) fn folder() -> Option<PathBuf> {
+    state().as_ref().and_then(|s| s.path.parent().map(Path::to_path_buf))
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
@@ -767,6 +823,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
+            | Target::HeatHaze
             | Target::Fov(_)
             | Target::Language => None,
         }
@@ -806,6 +864,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
+            | Target::HeatHaze
             | Target::Fov(_)
             | Target::Language => {}
         }

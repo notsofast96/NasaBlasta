@@ -3,7 +3,49 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// The dev console's texture knobs (`tic-87ed`): a mip bias added to every
+/// sampler made from now on (`f32` bits), and an anisotropy for its
+/// trilinear and anisotropic ones (0: the title's).
+static BIAS: AtomicU32 = AtomicU32::new(0);
+static ANISOTROPY: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_bias(bias: f32) {
+    BIAS.store(bias.clamp(-4.0, 4.0).to_bits(), Relaxed);
+}
+
+pub fn bias() -> f32 {
+    f32::from_bits(BIAS.load(Relaxed))
+}
+
+pub fn set_anisotropy(n: u8) {
+    ANISOTROPY.store(n.min(16), Relaxed);
+}
+
+pub fn anisotropy() -> u8 {
+    ANISOTROPY.load(Relaxed)
+}
+
+/// A sampler about to be made, with the console's knobs.
+pub(crate) fn adjust(desc: &mut D3D12_SAMPLER_DESC) {
+    let bias = bias();
+    if bias != 0.0 {
+        desc.MipLODBias = (desc.MipLODBias + bias).clamp(-16.0, 15.99);
+    }
+    let n = anisotropy();
+    let filter = desc.Filter.0 as u32;
+    let (kind, reduction) = (filter & 0x55, filter & 0x180);
+    if n > 1 && (kind == 0x15 || kind == 0x55) {
+        desc.Filter = D3D12_FILTER((reduction | 0x55) as i32);
+        desc.MaxAnisotropy = u32::from(n);
+    } else if n == 1 && kind == 0x55 {
+        desc.Filter = D3D12_FILTER((reduction | 0x15) as i32);
+        desc.MaxAnisotropy = 1;
+    }
+}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]

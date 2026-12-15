@@ -117,6 +117,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
+use crate::perthread::{Line, PLACES};
 use crate::shadow::Shadow;
 
 /// A large buffer's bytes, and a slot of the address range.
@@ -156,7 +157,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    shadows_mut().iter_mut().for_each(|s| **s = vec![None; slots as usize]);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -332,7 +333,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
-static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// The same in each place: a thread reads that of its own
+/// (`crate::perthread`), a change is made in all with all locked.
+static SHADOWS: [Line<RwLock<Vec<Option<Arc<Shadow>>>>>; PLACES] = [const { Line(RwLock::new(Vec::new())) }; PLACES];
+
+/// Every place of [`SHADOWS`], locked for a change.
+fn shadows_mut() -> Vec<std::sync::RwLockWriteGuard<'static, Vec<Option<Arc<Shadow>>>>> {
+    SHADOWS.iter().map(|s| s.write().unwrap_or_else(|e| e.into_inner())).collect()
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -398,12 +406,10 @@ impl State {
     /// entries, invalidates staged views, and returns it to drop outside [`STATE`].
     fn detach_buffer(&mut self, slot: u32) -> Option<SettledDrop> {
         let b = self.buffers.remove(&slot)?;
-        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        let mut shadows = shadows_mut();
         for s in slot..slot + b.slots {
             self.taken[s as usize] = false;
-            if let Some(e) = shadows.get_mut(s as usize) {
-                *e = None;
-            }
+            shadows.iter_mut().filter_map(|all| all.get_mut(s as usize)).for_each(|e| *e = None);
         }
         // Views staged there answer no more.
         let start = slot_address(slot);
@@ -510,12 +516,10 @@ impl State {
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            let mut shadows = shadows_mut();
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
-                if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
-                }
+                shadows.iter_mut().filter_map(|all| all.get_mut(s as usize)).for_each(|e| *e = Some(shadow.clone()));
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
@@ -1090,7 +1094,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let shadow = SHADOWS[crate::perthread::place()].read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);

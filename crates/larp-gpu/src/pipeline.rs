@@ -76,6 +76,8 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// Its program's name without group and hash suffix (`crate::groups`).
+    pub(crate) name: Option<Box<str>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -220,6 +222,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad_lists: OnceLock::new(),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                name: crate::cullfirst::program_name(bytes).map(|n| crate::cullfirst::bare(n).into()),
             })
         })
         .clone()
@@ -327,7 +330,9 @@ impl Shader {
                 let container = self.bytes_for_translation("translation")?;
                 let container: &[u8] = &container;
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let lists = crate::shader_replace::has(&self.hash, self.stage);
+                // A replacement would bring back the effects left out of the program.
+                let stripped = crate::shader_cache::postfx_strips(container).any();
+                let lists = !stripped && crate::shader_replace::has(&self.hash, self.stage);
                 let mut done =
                     catch_translation(self.stage, &self.hash, false, || translate(container, false, lists));
                 drop(zone);
@@ -361,6 +366,7 @@ impl Shader {
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
                 match &mut done {
+                    Ok(_) if stripped && !without => {}
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
@@ -697,6 +703,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad_lists: OnceLock::new(),
         ambient: None,
         cull: first.cull,
+        name: first.name.clone(),
     }))
 }
 
@@ -886,6 +893,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Its group (`crate::groups`) and the cached verdict of the console's name patterns.
+    group: u8,
+    verdict: std::sync::atomic::AtomicU32,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1022,8 +1032,28 @@ pub(crate) fn refused(this: This) -> Option<String> {
     Some(named.join(", "))
 }
 
+/// The title's names of the shaders of `this`, each with its stage.
+pub(crate) fn names(this: This) -> String {
+    if this.is_null() {
+        return "none".to_owned();
+    }
+    let named: Vec<String> = pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| {
+            let name = s.container_bytes().and_then(|b| make::entry_name(&b).map(str::to_owned));
+            format!("{} {}", s.hash, name.as_deref().unwrap_or("?"))
+        })
+        .collect();
+    named.join(" + ")
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    (crate::groups::active() && crate::groups::skips(p.group, &p.verdict, &p.shaders)) || skipped_shader(&p.shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1127,6 +1157,8 @@ fn hand_out(
         host,
         quad,
         builder,
+        group: crate::groups::of_shaders(&shaders),
+        verdict: std::sync::atomic::AtomicU32::new(0),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

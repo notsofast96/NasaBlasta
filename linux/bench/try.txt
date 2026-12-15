@@ -1,0 +1,18 @@
+# As neighborhood.txt, with a longer stay for linux/try.py's stretches.
+0s only
+
+23s press A every 3s until world
+
+world+26s look 180 0
+
+world+30s press DOWN
+world+36s measure
+world+45s press DOWN
+world+52s shot
+world+55s shot
+world+58s shot
+world+60s press DOWN
+world+75s press DOWN
+world+90s press DOWN
+world+105s press DOWN
+world+110s quit

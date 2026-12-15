@@ -111,6 +111,8 @@ pub mod host;
 mod lower;
 mod made;
 mod own_bits;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
@@ -129,7 +131,7 @@ pub use lower::{
     HeapFirstLane, HeapNonuniform, bvh_fences_enabled, coherent_views_enabled, heap_first_lane,
     heap_nonuniform, host_amd, host_native_f16_override, host_nvidia, host_rdna4,
     host_uses_native_f16, host_uses_wave32, host_wave64, parse_host_native_f16_env, quad_live_on,
-    resolve_host_native_f16, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna,
+    resolve_host_native_f16, set_host_amd, set_host_f16, set_host_max_wave, set_host_nvidia, set_host_rdna,
     set_host_rdna2, set_host_rdna4, set_host_uses_native_f16,
 };
 pub use rect::rect_list_gs;
@@ -412,8 +414,11 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: host Frc as-is.
     pub const FRACT: u32 = 8;
+    /// f32 to f16 by the host's own conversions (only where [`super::set_host_f16`] says they round
+    /// as the console's).
+    pub const F16: u32 = 16;
     /// All RDNA float forms enabled.
-    pub const ALL: u32 = 15;
+    pub const ALL: u32 = 31;
 }
 
 /// Parses a decimal or `0x`-hexadecimal bitmask; returns `unset` when missing or unparseable.
@@ -611,7 +616,8 @@ pub fn wave32_form() -> Option<(usize, &'static str)> {
 fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

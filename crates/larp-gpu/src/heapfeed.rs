@@ -51,12 +51,18 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+#[cfg(feature = "diagnostics")]
+mod card;
+mod parcel;
+pub(crate) mod scatter;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyRef};
+use crate::host::{CopyClass, CopyUp};
+use crate::perthread::Line;
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -106,11 +112,11 @@ impl Event {
 const EVENTS: usize = 9;
 
 /// Whether the title-side hooks are all in ([`hooked`]).
-static HOOKED: AtomicBool = AtomicBool::new(false);
+static HOOKED: Line<AtomicBool> = Line(AtomicBool::new(false));
 
 /// Whether the heap is not fed: said once, at the first ask for its title
 /// buffer that finds it cannot be ([`feeding`], [`refused`]).
-static NOT_FED: AtomicBool = AtomicBool::new(false);
+static NOT_FED: Line<AtomicBool> = Line(AtomicBool::new(false));
 
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
@@ -192,9 +198,8 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
-    /// Number of contiguous staging cuts coalesced into this copy (`>= 1`),
-    /// passed to `Staging::taken_n` when drained.
-    pub(crate) pieces: u32,
+    /// Its place among all the feeds' copies ([`SEQ`]).
+    seq: u64,
 }
 
 /// The card buffer and what it is of.
@@ -206,9 +211,14 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What a feed holds, under its lock. Each announcing thread keeps to one
+/// of [`shards`] feeds ([`feed`]), so that the title's recording threads do
+/// not wait for each other (tic-8364). An announcement numbers its copy
+/// ([`SEQ`]), then takes its bytes and queues it, all under its feed's
+/// lock: of two copies of the same bytes the one numbered later was taken
+/// after everything announced before it. A submission takes the copies with
+/// every feed's lock held ([`drain`]), so it has all those numbered so far,
+/// and sends them in the order of their numbers.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -218,10 +228,16 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Small announcements that go as a parcel ([`parcel`]).
+    kept: parcel::Kept,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// What this feed adds to the first of [`COUNTS`] and to [`HELD_US`]
+    /// at the next [`drain`].
+    counts: [u64; 2 * EVENTS],
+    held_us: u64,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -235,18 +251,119 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            kept: parcel::Kept::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            counts: [0; 2 * EVENTS],
+            held_us: 0,
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+}
+
+const SHARDS_MOST: usize = 32;
+const SHARDS_DEFAULT: usize = 8;
+
+/// A feed on cache lines of its own.
+#[repr(align(128))]
+struct Shard(Mutex<Feed>);
+
+static FEEDS: [Shard; SHARDS_MOST] = [const { Shard(Mutex::new(Feed::new())) }; SHARDS_MOST];
+
+/// The number of the next copy queued, over all the feeds.
+static SEQ: Line<AtomicU64> = Line(AtomicU64::new(0));
+
+/// The feeds in use: `LARP_FEED_SHARDS`, 1 to 32, 8 by default. One with the check, whose
+/// model is one feed's.
+fn shards() -> &'static [Shard] {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    let n = *COUNT.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            return 1;
+        }
+        let asked = std::env::var("LARP_FEED_SHARDS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let n = asked.unwrap_or(SHARDS_DEFAULT).clamp(1, SHARDS_MOST);
+        tracing::info!(shards = n, "the fed graphics heap: feeds the title's threads announce into (LARP_FEED_SHARDS)");
+        n
+    });
+    &FEEDS[..n]
+}
+
+fn held(shard: &Shard) -> std::sync::MutexGuard<'_, Feed> {
+    shard.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Every feed, locked in order: nobody announces meanwhile.
+fn all() -> Vec<std::sync::MutexGuard<'static, Feed>> {
+    shards().iter().map(held).collect()
+}
+
+/// Every copy queued so far, in order, for submission `number`, the parcel
+/// of what was kept for one ([`parcel`]), and the card buffer; none before
+/// that is made.
+fn drain(number: u64) -> Option<(Vec<Queued>, Option<parcel::Parcel>, ID3D12Resource)> {
+    let mut packer = scatter::ready().then(|| parcel::PACKER.lock().unwrap_or_else(|e| e.into_inner()));
+    let (buffer, mut taken) = {
+        let mut feeds = all();
+        QUEUED.store(false, Ordering::Release);
+        WAITING.store(0, Ordering::Relaxed);
+        if let Some(packer) = &mut packer {
+            for (i, feed) in feeds.iter_mut().enumerate() {
+                packer.take(i, &mut feed.kept);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        card::sent(&feeds[0]);
+        let taken: Vec<Vec<Queued>> = feeds
+            .iter_mut()
+            .map(|feed| {
+                let room = feed.queued.len();
+                std::mem::replace(&mut feed.queued, Vec::with_capacity(room))
+            })
+            .collect();
+        (feeds[0].heap.as_ref().map(|h| h.shadow.buffer.clone()), taken)
+    };
+    // The pieces count as waiting until here, so no arena was used again.
+    for (shard, queued) in shards().iter().zip(&taken) {
+        let mut feed = held(shard);
+        for q in queued {
+            feed.staging.taken(q.arena, number);
+        }
+        for (i, n) in std::mem::replace(&mut feed.counts, [0; 2 * EVENTS]).into_iter().enumerate() {
+            if n != 0 {
+                count(i, n);
+            }
+        }
+        count(HELD_US, std::mem::take(&mut feed.held_us));
+    }
+    let buffer = buffer?;
+    let parcel = packer.and_then(|mut p| p.parcel(number, &mut taken));
+    Some((in_order(taken, |q| q.seq), parcel, buffer))
+}
+
+/// What the feeds queued, each feed's in order, as one run in order.
+fn in_order<T>(mut taken: Vec<Vec<T>>, seq: impl Fn(&T) -> u64) -> Vec<T> {
+    taken.retain(|queued| !queued.is_empty());
+    if taken.len() < 2 {
+        return taken.pop().unwrap_or_default();
+    }
+    let mut queued: Vec<T> = Vec::with_capacity(taken.iter().map(Vec::len).sum());
+    queued.extend(taken.into_iter().flatten());
+    // (The stable sort merges runs already in order.)
+    queued.sort_by_key(seq);
+    queued
+}
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -266,15 +383,23 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// This thread's feed.
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static MINE: usize = THREADS.fetch_add(1, Ordering::Relaxed));
+    let shards = shards();
+    // (A thread at its end has no locals any more.)
+    held(&shards[MINE.try_with(|&i| i).unwrap_or(0) % shards.len()])
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
-        Err(_) => return,
-    };
+    let mut released = Vec::new();
+    for shard in shards() {
+        if let Ok(mut feed) = shard.0.try_lock() {
+            released.extend(feed.staging.trim(finished, now));
+        }
+    }
+    released.extend(parcel::trim(finished, now));
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
     }
@@ -282,27 +407,10 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
-static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static RANGE: Line<[AtomicU64; 2]> = Line([const { AtomicU64::new(0) }; 2]);
 
 /// Whether copies are queued (asked at every submission).
-static QUEUED: AtomicBool = AtomicBool::new(false);
-
-/// The bytes of the copies queued since they last went to the copy queue.
-static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Queued bytes from which an announcement sends them to the copy queue
-/// at once, ahead of the next submission (`crate::host::heap_early`, `larpcity/larp#6200`).
-pub(crate) const EARLY_BYTES: u64 = 512 << 10;
-
-fn early_due(queued: u64) -> bool {
-    queued >= EARLY_BYTES
-}
-
-pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
-    if early_due(bytes) {
-        send();
-    }
-}
+static QUEUED: Line<AtomicBool> = Line(AtomicBool::new(false));
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -340,59 +448,15 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is memory of ours of `len` bytes, written only by this
+    // thread.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
 }
 
-/// Returns the merged byte length when two adjacent fed-heap uploads come from
-/// the same staging arena and touch contiguously in both upload offset and
-/// card-buffer destination.
-fn can_coalesce_span(
-    prev_arena: Option<usize>,
-    prev_offset: u64,
-    prev_at: u64,
-    prev_len: u64,
-    prev_pieces: u32,
-    arena: Option<usize>,
-    offset: u64,
-    at: u64,
-    len: u64,
-) -> Option<u64> {
-    if prev_arena.is_none() || prev_arena != arena || prev_pieces == u32::MAX {
-        return None;
-    }
-    if prev_offset.checked_add(prev_len) != Some(offset) || prev_at.checked_add(prev_len) != Some(at) {
-        return None;
-    }
-    prev_len.checked_add(len)
-}
-
 impl Feed {
-    /// Appends a queued copy, coalescing it with the previous queued copy when
-    /// both come from the same staging arena and touch contiguously in upload
-    /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
-        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
-        if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-        {
-            prev.len = merged_len;
-            prev.pieces += 1;
-            return;
-        }
-        let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
-        if was_empty {
-            QUEUED.store(true, Ordering::Release);
-        }
-    }
-
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -401,7 +465,22 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
+        let at = from - start;
+        if self.kept.takes(at, to - from) {
+            // (Before the bytes are taken: see [`Feed`].)
+            let seq = SEQ.fetch_add(1, Ordering::AcqRel);
+            self.kept.keep(at, to - from, seq, |into| take(from, into, to - from));
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                self.kept.last(&mut model[at..at + to - from]);
+            }
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        WAITING.fetch_add(len, Ordering::Relaxed);
+        // (Before the bytes are taken: see [`Feed`].)
+        let seq = SEQ.fetch_add(1, Ordering::AcqRel);
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -411,11 +490,13 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
+            QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
+        QUEUED.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -437,12 +518,14 @@ fn no_upload_memory() {
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
+    scatter::begin(len);
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
     loop {
-        let mut feed = feed();
+        let mut feeds = all();
+        let feed = &mut *feeds[0];
         if feed.heap.is_some() {
-            drop(feed);
+            drop(feeds);
             drop(made);
             return false;
         }
@@ -455,7 +538,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             {
                 feed.model = None;
             }
-            drop(feed);
+            drop(feeds);
             drop(made.take());
             match want.make() {
                 Some(m) => {
@@ -475,12 +558,14 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        for feed in &mut feeds {
+            feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
-        drop(feed);
+        drop(feeds);
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
@@ -589,8 +674,8 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        feed.counts[2 * event as usize] += 1;
+                        feed.counts[2 * event as usize + 1] += (b - a) as u64;
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -613,12 +698,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        feed.held_us += held.elapsed().as_micros() as u64;
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
-            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            send_early();
             return;
         };
         match want.make() {
@@ -658,7 +743,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    for mut feed in all() {
+        feed.cards_own.clone_from(&joined);
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1602,6 +1689,12 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    parcel::line(frames);
+    scatter::line(frames);
+    if scatter::ready() && early().is_some() {
+        let n = EARLIES.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!("the fed graphics heap: {n:.1} sends a frame ahead of submissions (LARP_HEAP_EARLY)");
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1677,20 +1770,22 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// With the check, behind a send of the heap's copies.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_card(host: &crate::host::Host, buffer: &ID3D12Resource) {
+    card::check(host, buffer);
+}
+
+/// Whether the heap's writes go on a queue of their own ([`scatter`]): by
+/// [`send`], not with other copies.
+pub(crate) fn apart() -> bool {
+    scatter::ready()
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED_BYTES.store(0, Ordering::Relaxed);
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken_n(q.arena, q.pieces, number);
-        }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
+    let (queued, _, buffer) = drain(number)?;
     if queued.is_empty() {
         return None;
     }
@@ -1705,67 +1800,118 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED_BYTES.store(0, Ordering::Relaxed);
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken_n(q.arena, q.pieces, number);
+    send_for(host, number).into_iter().for_each(crate::host::retire);
+}
+
+/// Without the parcels: queued bytes from which an announcement sends them
+/// at once (`crate::host::heap_early`, `larpcity/larp#6200`).
+const EARLY_BYTES: u64 = 512 << 10;
+
+/// Bytes queued as copies of their own since the last [`drain`].
+static WAITING: Line<AtomicU64> = Line(AtomicU64::new(0));
+
+/// Upload buffers of their own that [`send_early`] sent copies from: kept
+/// until the submission they were sent ahead of is started ([`started`]),
+/// for which they are then retired.
+static EARLY: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// `LARP_HEAP_EARLY`: bytes of copies waiting at which they are sent without
+/// waiting for a submission, so that they run while the title records (1024
+/// KiB; 0: only submissions send them). With the parcels alone
+/// ([`scatter`]): without, it gained nothing.
+fn early() -> Option<u64> {
+    static EARLY: OnceLock<Option<u64>> = OnceLock::new();
+    *EARLY.get_or_init(|| {
+        let kb = std::env::var("LARP_HEAP_EARLY").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024);
+        tracing::info!(kb, "the fed graphics heap: copies sent ahead of submissions (LARP_HEAP_EARLY)");
+        (kb > 0).then_some(kb << 10)
+    })
+}
+
+/// Sends what is queued now, ahead of the next submission, if enough waits.
+fn send_early() {
+    if !scatter::ready() {
+        if WAITING.load(Ordering::Relaxed) >= EARLY_BYTES {
+            crate::host::heap_early();
         }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
         return;
+    }
+    if early().is_some_and(|most| WAITING.load(Ordering::Relaxed) >= most)
+        && let Some(host) = crate::host::host()
+    {
+        host.between_submissions(|number| {
+            let own = send_for(host, number);
+            EARLY.lock().unwrap_or_else(|e| e.into_inner()).extend(own);
+            EARLIES.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Sends made early, since the last frame line.
+static EARLIES: AtomicU64 = AtomicU64::new(0);
+
+/// A submission is started: what was sent ahead of it is let go with it.
+pub(crate) fn started() {
+    if scatter::ready() && early().is_some() {
+        let own = std::mem::take(&mut *EARLY.lock().unwrap_or_else(|e| e.into_inner()));
+        own.into_iter().for_each(crate::host::retire);
+    }
+}
+
+/// [`send`]; the upload buffers of their own to keep until the submission
+/// has finished.
+fn send_for(host: &crate::host::Host, number: u64) -> Vec<ID3D12Resource> {
+    let Some((queued, mut parcel, buffer)) = drain(number) else { return Vec::new() };
+    if queued.is_empty() && parcel.is_none() {
+        return Vec::new();
     }
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyRef<'_>> = queued
+    scatter::send(host, &buffer, &queued, parcel.as_mut());
+    let copies: Vec<CopyUp> = queued
         .iter()
-        .map(|q| CopyRef {
+        .map(|q| CopyUp {
             class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
+            to: buffer.clone(),
+            from: q.buffer.clone(),
             offset: q.offset,
             at: q.at,
             len: q.len,
+            piece_id: 0,
         })
         .collect();
-    host.copy_send_refs(number, &copies);
-    drop(copies);
+    host.copy_send(number, &copies);
+    #[cfg(feature = "diagnostics")]
+    card::check(host, &buffer);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
-        }
-    }
+    let own = queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer);
+    own.chain(parcel.filter(|p| p.arena.is_none()).map(|p| p.buffer)).collect()
 }
 
 /// Reclaims excess idle 16 MiB upload arenas held by the fed heap staging pool
 /// outside its lock so streaming bursts do not stay committed in RAM.
 pub(crate) fn reclaim_idle(keep_idle: usize) {
     let finished = crate::host::finished();
-    let reclaimed = feed().staging.reclaim_idle(finished, keep_idle);
-    drop(reclaimed);
+    let shards = shards();
+    for shard in shards {
+        let reclaimed = held(shard).staging.reclaim_idle(finished, keep_idle.div_ceil(shards.len()));
+        drop(reclaimed);
+    }
+    parcel::reclaim(finished, keep_idle);
 }
 
 #[cfg(test)]
-mod coalesce_tests {
-    use super::can_coalesce_span;
+mod shard_tests {
+    use super::in_order;
 
     #[test]
-    fn coalesces_only_contiguous_same_arena_spans() {
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280, 128), Some(384));
-        // Different arenas or non-arena buffers never coalesce.
-        assert_eq!(can_coalesce_span(None, 0, 1024, 256, 1, None, 256, 1280, 128), None);
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(1), 256, 1280, 128), None);
-        // Gap in upload offset or destination offset does not coalesce.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 272, 1280, 128), None);
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1296, 128), None);
-        // Piece count saturation guard.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, u32::MAX, Some(0), 256, 1280, 128), None);
+    fn copies_of_several_feeds_go_in_the_order_of_their_numbers() {
+        let taken = vec![vec![(1, 'a'), (4, 'a'), (5, 'a')], vec![], vec![(0, 'b'), (6, 'b')], vec![(2, 'c'), (3, 'c')]];
+        let sent: Vec<u64> = in_order(taken, |q| q.0).into_iter().map(|q| q.0).collect();
+        assert_eq!(sent, [0, 1, 2, 3, 4, 5, 6]);
+        assert!(in_order(Vec::<Vec<u64>>::new(), |&q| q).is_empty());
+        assert_eq!(in_order(vec![vec![], vec![7, 9]], |&q| q), [7, 9]);
     }
 }

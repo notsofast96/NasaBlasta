@@ -40,7 +40,7 @@ static D3D12MA::ALLOCATION_FLAGS texheap_fit() {
 
 // D3D12 Tight Alignment (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`, Agility SDK 1.616+).
 // Defined explicitly so MinGW headers without Agility SDK 1.616+ enums compile cleanly.
-static constexpr D3D12_RESOURCE_FLAGS LARP_TIGHT_ALIGNMENT_FLAG =
+static const D3D12_RESOURCE_FLAGS LARP_TIGHT_ALIGNMENT_FLAG =
     static_cast<D3D12_RESOURCE_FLAGS>(0x400);
 static constexpr D3D12_FEATURE LARP_FEATURE_TIGHT_ALIGNMENT =
     static_cast<D3D12_FEATURE>(54);

@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod crashguard;
+pub mod devcon;
 pub mod firstperson;
 pub mod fov;
 mod host;
@@ -64,6 +65,7 @@ pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
+pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
 #[cfg(feature = "diagnostics")]

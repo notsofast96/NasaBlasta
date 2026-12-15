@@ -1,0 +1,13 @@
+# neighborhood.txt with a third of the measuring (bench.sh --quick): for
+# trying changes; take final numbers with the full script. See tic-9f3f.
+0s only
+
+23s press A every 3s until world
+
+world+26s look 180 0
+
+world+30s press DOWN
+world+35s shot
+world+36s measure
+world+45s press DOWN
+world+53s quit

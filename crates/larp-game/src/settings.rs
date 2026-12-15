@@ -55,6 +55,11 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The title's depth of field (`larp_gpu::shader_cache`): 0 left out (the
+    /// layer's default), 1 kept.
+    DepthOfField,
+    /// The title's heat haze, the same.
+    HeatHaze,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
@@ -85,6 +90,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::DepthOfField | Target::HeatHaze => Some("off"),
             Target::Fov(_) => Some("the title's own"),
         }
     }
@@ -104,6 +110,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
+            | Target::HeatHaze
             | Target::Fov(_)
             | Target::Language => false,
         }
@@ -506,6 +514,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "The blur of what is out of focus. Off: everything stays sharp.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it or without it once, at start"),
+        env: Some("LARP_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat shimmer",
+        about: "The shimmer of hot air over the picture. Off: none; sky and haze in the distance stay.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it or without it once, at start"),
+        env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
         key: "motion_blur",

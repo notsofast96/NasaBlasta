@@ -42,7 +42,7 @@ enum Root {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
-    address: u64,
+    pub(crate) address: u64,
     size: u32,
     stride: u32,
 }
@@ -50,7 +50,7 @@ pub(crate) struct VertexView {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
-    address: u64,
+    pub(crate) address: u64,
     size: u32,
     format: u32,
 }
@@ -490,7 +490,7 @@ pub(crate) struct State {
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
-    input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    input_copies: Vec<(bool, Held, u64, u64)>,
     /// Per-(list_id, texture_writes) read-only `SHADER_READ` texture deduplication
     /// and batching cache (`HostList::uses_shader_read_batch`; adapted from upstream larp PR #4241, GPL-3.0-or-later).
     tex_reads: TexReadCache,
@@ -651,6 +651,24 @@ struct Memo {
     frame: u64,
 }
 
+/// A copy a draw uses: the fed heap's, which is never let go, without a
+/// count of its own (every draw of every thread would change the one count).
+enum Held {
+    Own(std::sync::Arc<crate::shadow::Shadow>),
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for Held {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Held::Own(shadow) => shadow,
+            Held::Fed(shadow) => shadow,
+        }
+    }
+}
+
 impl Memo {
     fn clear(&mut self) {
         if self.filled > 0 {
@@ -662,7 +680,7 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<Held> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -687,7 +705,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(Held::Fed(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -722,7 +740,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(Held::Own(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -739,7 +757,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(Held::Own)
     }
 }
 
@@ -1722,7 +1740,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            crate::host::CONSTANTS_IN_PLACE.add(1);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1868,11 +1886,11 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: crate::perthread::Count = crate::perthread::Count::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.sum()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2410,10 +2428,10 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: crate::perthread::Count = crate::perthread::Count::new();
 
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DISPATCHED.sum()
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -2463,7 +2481,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<Held>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -3116,6 +3134,13 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    /// [`Self::set_table`] with the fill noted taken already
+    /// (`crate::tablefill::noted`, on the thread that filled it: a list
+    /// written down is translated on another, `crate::list::thin`).
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -3123,7 +3148,7 @@ impl State {
         }
         let at = &mut slots[s];
         at.used = true;
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -3541,7 +3566,7 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1).map(Held::Own));
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -3825,10 +3850,15 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if crate::cardzones::by_group() {
+            crate::cardzones::group(list, crate::groups::of_host(p));
+        } else if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+        }
+        if !compute {
+            crate::groups::shade(list, crate::groups::of_host(p));
         }
         let l = &list.list;
         if CAST_USE_DIRTY.get() {
@@ -4213,7 +4243,7 @@ impl State {
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+                let shadow = address.and_then(|a| find(a).map(|s| (a, std::sync::Arc::clone(&s))));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
@@ -4958,6 +4988,8 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        // (Compute over a surface; what is in one dimension feeds draws.)
+        let [x, y, z] = if y > 1 && crate::tryout::on(crate::tryout::Idea::NoGpu) { [1, 1, 1] } else { [x, y, z] };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -4969,6 +5001,11 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        crate::turns::next_of(
+            list,
+            if y > 1 { crate::turns::What::Surface } else { crate::turns::What::Line },
+            x.saturating_mul(y).saturating_mul(z),
+        );
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4992,7 +5029,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        DISPATCHED.add(1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -5051,6 +5088,12 @@ impl State {
         table: u64,
         view: &View,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _reading = match self.table_slots[1].get(usize::from(slot)) {
+            Some(SlotTable { described: Described::Persistent(i), table: at, .. }) if *at == table => {
+                crate::list::table_reading(*i)
+            }
+            _ => None,
+        };
         let check = BuiltCheck {
             part: self.part,
             list: list.id(),
@@ -6278,6 +6321,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    crate::turns::next(list, crate::turns::What::Draw);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -6286,7 +6330,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    DRAWN.add(1);
                     true
                 }
                 Err(_) => false,
@@ -6563,6 +6607,12 @@ impl State {
                     selected.retain(|&k| k < LIST_MOST);
                 }
                 &selected[..]
+            };
+            // Held while the table's records are read, here and in `stand`:
+            // no rewrite of it meanwhile (`crate::list::thin`).
+            let _reading = match described {
+                Described::Persistent(i) => crate::list::table_reading(i),
+                _ => None,
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Zero-copy standing-table fast path: ~80%+ of binds reuse a
@@ -7803,6 +7853,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            crate::turns::next(list, crate::turns::What::Draw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7817,7 +7868,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried_with(list, ran, p);
         if !ran {
@@ -8041,6 +8092,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            crate::turns::next(list, crate::turns::What::Draw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -8052,7 +8104,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried_with(list, ran, p);
         if !ran {
@@ -8323,6 +8375,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        crate::turns::next(list, if kind == DISPATCH { crate::turns::What::Indirect } else { crate::turns::What::Draw });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -8352,9 +8405,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            DISPATCHED.add(1);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && ambient_indirect_eligible(
@@ -9049,6 +9102,14 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    use crate::tryout::{Idea, on};
+    let one: Vec<RECT>;
+    let rects = if on(Idea::NoPixels) || on(Idea::NoGpu) {
+        one = rects.iter().map(|r| RECT { right: r.left + 1, bottom: r.top + 1, ..*r }).collect();
+        &one
+    } else {
+        rects
+    };
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }

@@ -1,0 +1,21 @@
+# Changes the upscaler mode in game, native to performance to balanced and
+# back, for errors and wrong pictures after the renderer is made again.
+# Not a speed test. See tic-ab4b.
+0s only
+23s press A every 3s until world
+world+26s look 180 0
+world+30s press DOWN
+world+36s shot
+world+38s measure
+world+39s set upscaler_mode performance
+world+50s shot
+world+51s set upscaler_mode ultra performance
+world+52s press DOWN
+world+62s shot
+world+63s set upscaler_mode balanced
+world+66s press DOWN
+world+74s shot
+world+75s set upscaler_mode native
+world+78s press DOWN
+world+96s shot
+world+97s quit

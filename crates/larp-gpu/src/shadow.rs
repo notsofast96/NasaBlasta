@@ -3809,7 +3809,8 @@ struct Entry<S = Arc<Shadow>> {
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: crate::perthread::Line<RwLock<BTreeMap<(u64, usize), Entry>>> =
+    crate::perthread::Line(RwLock::new(BTreeMap::new()));
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
@@ -3827,7 +3828,7 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 
 /// How often the table of title buffers was opened for a change
 /// ([`buffers_mut`]).
-static OPENED: AtomicU64 = AtomicU64::new(0);
+static OPENED: crate::perthread::Line<AtomicU64> = crate::perthread::Line(AtomicU64::new(0));
 
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and

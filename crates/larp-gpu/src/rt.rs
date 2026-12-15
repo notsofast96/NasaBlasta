@@ -2815,6 +2815,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             && let (Some(f), Some(r)) = (&from_range, &range)
         {
             let copies = &ready.copies;
+            crate::turns::next(l, crate::turns::What::Ours);
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
@@ -3442,6 +3443,8 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("ray tracing: builds dropped, their list is not one of ours or has no host list"));
     }
 }
 
@@ -3449,6 +3452,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    crate::turns::next(l, crate::turns::What::Ours);
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -4249,6 +4253,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
+    crate::turns::next(l, crate::turns::What::Ours);
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {

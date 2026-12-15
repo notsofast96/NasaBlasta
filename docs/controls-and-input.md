@@ -36,6 +36,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **MiniXS Settings Menu** | **`F1`** / **`F10`** | — |
 | **MiniXS Performance Overlay** | **`F3`** | — |
+| **MiniXS Dev Console** (groups of the game's work off/coarser/every Nth frame, card time by group, profiles; `help` inside) | **`~`** | — |
 | **Full-Res Backbuffer Screenshot** | **`F12`** | — |
 | **Analog Trigger Keys (minigames)** | **`F11`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |

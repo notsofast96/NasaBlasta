@@ -1,0 +1,19 @@
+# Home save: from the balcony where the game resumes, turn to face the
+# neighborhood (about 13,000 draws a frame) and hold. See tic-7cac.
+0s only
+
+# The start screen's PLAYER button; presses before it is shown do nothing.
+23s press A every 3s until world
+
+# `world` begins while the game still loads; play begins about 18 s later.
+world+26s look 180 0
+
+# D-pad down only reveals the HUD, and keeps the idle camera away.
+world+30s press DOWN
+world+36s shot
+world+38s measure
+world+45s press DOWN
+world+60s press DOWN
+world+75s press DOWN
+world+84s shot
+world+84.5s quit

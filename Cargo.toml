@@ -97,6 +97,14 @@ debug = "line-tables-only"
 lto = "fat"
 codegen-units = 1
 
+# Fast iteration dev profile: release codegen speed, zero LTO, incremental builds,
+# high parallelism across 64 threads (rebuilds larp-gpu changes in seconds).
+[profile.dev-fast]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 64
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

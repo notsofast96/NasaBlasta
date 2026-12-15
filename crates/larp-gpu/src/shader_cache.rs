@@ -5,7 +5,8 @@
 //! (`larp_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, one that did not change keeps its translations
 //! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
+//! again only the programs it applies to. The screen effects left out of a
+//! program are part of its key too ([`postfx_key`]). Entries go through
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -18,7 +19,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -243,6 +244,11 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    if strips.any() {
+        tracing::info!(hash = %&blake3::hash(container).to_hex()[..16], id, ?strips, "screen effects left out of this program");
+    }
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -250,12 +256,64 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
     }
+}
+
+/// Whether the title's depth of field and heat haze are kept, as the settings asked (left
+/// out unless asked for).
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(false);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the title's depth of field or leaves it out (`depth_of_field` in the menu,
+/// `LARP_DEPTH_OF_FIELD`). Read once, at the first translation: a later ask holds from the next
+/// start on.
+pub fn ask_depth_of_field(kept: bool) {
+    KEEP_DEPTH_OF_FIELD.store(kept, Ordering::Relaxed);
+}
+
+/// The same of the heat haze (`heat_haze`, `LARP_HEAT_HAZE`).
+pub fn ask_heat_haze(kept: bool) {
+    KEEP_HEAT_HAZE.store(kept, Ordering::Relaxed);
+}
+
+/// The screen effects left out in this run.
+pub(crate) fn postfx_asked() -> Strips {
+    static ASKED: OnceLock<Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = Strips {
+            dof: !KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            heat_haze: !KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+        };
+        tracing::info!(depth_of_field = !asked.dof, heat_haze = !asked.heat_haze, "screen effects kept");
+        asked
+    })
+}
+
+/// Which of [`postfx_asked`] change the program of `container`.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// `rules` with the effects left out of the program; `rules` itself for a program left whole,
+/// whose entry is the same whatever the settings.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&rules);
+    hash.update(b"postfx strips");
+    hash.update(&[u8::from(strips.dof), u8::from(strips.heat_haze)]);
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
@@ -697,6 +755,14 @@ mod tests {
             build_with(larp_shader::sources(), SHADER_CACHE_ENCODE_VERSION, SHADER_CACHE_EPOCH + 1),
             *build()
         );
+    }
+
+    #[test]
+    fn a_program_keeps_its_key_unless_an_effect_is_left_out_of_it() {
+        let key = |dof, heat_haze| postfx_key([7; 32], Strips { dof, heat_haze });
+        assert_eq!(key(false, false), [7; 32]);
+        let keys = std::collections::HashSet::from([key(false, false), key(true, false), key(false, true), key(true, true)]);
+        assert_eq!(keys.len(), 4);
     }
 
     fn sample_host_shader() -> HostShader {

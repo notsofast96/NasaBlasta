@@ -3424,6 +3424,9 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if crate::devcon::window_message(message, wparam, lparam) {
+        return true;
+    }
     reconcile_thread_cursor();
 
     if handle_gamepad_cursor_message(hwnd, message, wparam, lparam) {

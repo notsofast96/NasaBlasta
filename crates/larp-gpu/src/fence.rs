@@ -55,6 +55,7 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
+    crate::waitlog::wakes(event);
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }

@@ -492,6 +492,65 @@ mod sampler {
         }
     }
 
+    /// With group timing on (`crate::cardzones::by_group`, `tic-cf3b`): each
+    /// group's card time a frame with its dot and its console state (off,
+    /// once in N frames, a coarse rate), and under them a graph of the last
+    /// timings, a line a group.
+    fn groups(rows: &mut Vec<Row>) {
+        use crate::groups::{COUNT, GROUPS, RATE_NAMES};
+        static HISTORY: Mutex<(u64, VecDeque<[f32; COUNT]>)> = Mutex::new((0, VecDeque::new()));
+        if !crate::cardzones::by_group() {
+            return;
+        }
+        let (ms, measured) = crate::groups::times();
+        let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        if measured != history.0 {
+            history.0 = measured;
+            history.1.push_back(ms);
+            // Two minutes of timings, one a second: a point each three pixels.
+            while history.1.len() > GRAPH {
+                history.1.pop_front();
+            }
+        }
+        rows.push(Row { band: Band::Rule, spans: Vec::new() });
+        let total: f32 = ms.iter().sum();
+        rows.push(line("GPU work by group", if measured == 0 { "-".to_owned() } else { format!("{total:.1} ms") }, Tone::Value));
+        for (i, g) in GROUPS.iter().enumerate() {
+            let (off, every, rate) = (crate::groups::is_off(i as u8), crate::groups::every(i as u8), crate::groups::rate(i as u8));
+            if ms[i] < 0.05 && !off && every == 1 && rate == 0 {
+                continue;
+            }
+            let mut state = String::new();
+            if off {
+                state.push_str(" off");
+            }
+            if every > 1 {
+                state.push_str(&format!(" 1/{every}"));
+            }
+            if rate != 0 {
+                state.push(' ');
+                state.push_str(RATE_NAMES[usize::from(rate)]);
+            }
+            let tone = if off { Tone::Dim } else { Tone::Rgb(g.color) };
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![
+                    span(0, format!("{} {}", super::super::font_dot(), g.label), tone),
+                    right(format!("{:.2}{state}", ms[i]), if state.is_empty() { Tone::Text } else { Tone::Fixed }),
+                ],
+            });
+        }
+        // A line a group, of those shown above; the top the largest value.
+        let top = history.1.iter().flat_map(|m| m.iter().copied()).fold(1.0f32, f32::max);
+        let series = GROUPS
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| history.1.iter().any(|m| m[i] >= 0.05))
+            .map(|(i, g)| (g.color, history.1.iter().map(|m| ((m[i] / top) * 255.0).round().clamp(0.0, 255.0) as u8).collect()))
+            .collect();
+        rows.push(Row { band: Band::Lines(series), spans: Vec::new() });
+    }
+
     #[derive(Debug, Clone, Copy, Default)]
     struct BottleneckInput {
         vram_used: u64,
@@ -824,6 +883,7 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            groups(&mut rows);
             if let Some(label) = super::BUILD_LABEL.get() {
                 rows.push(Row {
                     band: Band::Plain,

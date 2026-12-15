@@ -2402,6 +2402,8 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the host GPU is AMD RDNA (32/64-lane waves), see [`set_host_rdna`].
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the host's f32 to f16 conversions are the console's, see [`set_host_f16`].
+static HOST_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the host GPU is AMD RDNA 2 (RX 6000), see [`set_host_rdna2`].
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the host GPU is AMD RDNA 4 (RX 9000, device ID 0x75xx), see [`set_host_rdna4`].
@@ -2470,12 +2472,19 @@ pub(super) fn host_rdna() -> u32 {
     }
     let asked = super::rdna_float();
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
-        asked
+        let f16 = HOST_F16.load(std::sync::atomic::Ordering::Relaxed);
+        asked & if f16 { super::rdna::ALL } else { !super::rdna::F16 }
     } else if host_nvidia() {
         asked & (super::rdna::MAX_MIN | super::rdna::LEGACY | super::rdna::MED3)
     } else {
         asked & (super::rdna::LEGACY | super::rdna::MED3)
     }
+}
+
+/// Tells the translator that the host converts f32 to f16 as the console does, bit for bit
+/// ([`super::rdna::F16`]): `legacyF32ToF16` toward zero, a native `fptrunc` to nearest even.
+pub fn set_host_f16(on: bool) {
+    HOST_F16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Tells the translator whether the host GPU is AMD RDNA 2 (RX 6000) under Windows.
@@ -6115,11 +6124,6 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn i32_to_half(&mut self, x: V) -> V {
         let c = self.cur;
         self.s.flags |= flags::NATIVE_LOW_PRECISION;
@@ -6143,9 +6147,26 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
     }
 
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
+    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
+    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
+    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
+    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// RADV's conversions give the same bits for every f32 (tic-ce22) and are used there.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        if host_rdna() & super::rdna::F16 != 0 {
+            let i32t = self.s.t.i32;
+            if rtz {
+                return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+            }
+            self.s.flags |= flags::NATIVE_LOW_PRECISION;
+            let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(c, Cast::ZExt, h, i32t);
+        }
         if !rtz && host_uses_native_f16() {
-            let c = self.cur;
             let x = self.as_int(f);
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let (k13, k16) = (k(self, 13), k(self, 16));
@@ -6169,7 +6190,6 @@ impl<'a> Lower<'a> {
             let nan = self.s.m.bin(c, Bin::Or, nan, sign);
             return self.s.m.select(c, is_nan, nan, r);
         }
-        let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

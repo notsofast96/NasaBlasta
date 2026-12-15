@@ -117,9 +117,17 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// `LARP_MOUSE_CAMERA=direct` (or `mouse_camera = direct` in `controls.ini`),
 /// gated to start-time opt-in with mouse and keyboard on so gamepad-only setups
 /// never patch the look hook at boot.
+/// An input script (`LARP_INPUT_SCRIPT`) turns the camera through it as well.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && mouse::mouse_camera_direct_at_boot()
+    (mouse::mnk_enabled() && mouse::mouse_camera_direct_at_boot())
+        || std::env::var_os("LARP_INPUT_SCRIPT").is_some_and(|v| !v.is_empty())
 });
+/// Radians of a scripted turn a camera call takes at most.
+const TURN_STEP: f32 = 0.1;
+/// Radians (right, up) an input script still has to turn the camera by.
+static TURN: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+/// `(block, when, right, up)` of the last scripted hand-out, for the second camera.
+static TURN_LATCH: Mutex<(usize, u64, f32, f32)> = Mutex::new((0, 0, 0.0, 0.0));
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")
@@ -186,6 +194,53 @@ fn cached_radial_wheel_active() -> bool {
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DELTA.add(dx, dy);
+    }
+}
+
+/// Turns the camera by `right` and `up` radians over its next calls, whether
+/// or not the mouse is captured.
+pub(crate) fn turn(right: f32, up: f32) {
+    let mut left = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    left.0 += right;
+    left.1 += up;
+}
+
+/// Takes a camera call's share of `left`.
+fn turn_share(left: &mut (f32, f32)) -> (f32, f32) {
+    let share = (left.0.clamp(-TURN_STEP, TURN_STEP), left.1.clamp(-TURN_STEP, TURN_STEP));
+    left.0 -= share.0;
+    left.1 -= share.1;
+    share
+}
+
+/// The scripted turn this camera call takes; repeated for the second camera
+/// that asks within [`BLEND_US`].
+fn take_turn(block: usize) -> (f32, f32) {
+    let now = now_us();
+    let mut latch = TURN_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, right, up) = *latch;
+    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+        return (right, up);
+    }
+    let (right, up) = turn_share(&mut TURN.lock().unwrap_or_else(|e| e.into_inner()));
+    *latch = (block, now, right, up);
+    (right, up)
+}
+
+/// Whether the title has a local player, no menu or pause, and asked for the
+/// look camera lately. Never without the look hook.
+pub(crate) fn player_has_camera() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    if base == 0 || last == 0 || now_us().saturating_sub(last) >= LIVE_US {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
+            .iter()
+            .all(|&flag| *((base + flag) as *const u8) == 0)
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
     }
 }
 
@@ -259,6 +314,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    let (right, up) = take_turn(block as usize);
+    if right != 0.0 || up != 0.0 {
+        // SAFETY: as in `add_look`: the block the callee just filled.
+        unsafe { add_look(block, -right, up) };
+    }
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -293,18 +353,43 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            add_look(block, dh, dp);
         }
     });
+}
+
+/// Adds `(dh, dp)` radians to a look block's heading and pitch deltas.
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` whose callee just filled it, and the
+/// hook is in (`BASE` is the known build's image).
+unsafe fn add_look(block: u64, dh: f32, dp: f32) {
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the caller's promise; `base + ENGINE_TIME_MS` lies in mapped `.data`.
+    unsafe {
+        let heading_ptr = (block as *mut u8).cast::<f32>();
+        let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
+        let cur_h = heading_ptr.read_unaligned();
+        let cur_p = pitch_ptr.read_unaligned();
+        heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
+        pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+        // The block's "looked lately" fields, as a stick that moved.
+        let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+        (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+        (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+        (block as *mut u8).add(0x94).write(1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_scripted_turn_is_handed_out_whole_in_small_steps() {
+    let mut left = (0.25, -0.04);
+    let shares: Vec<_> = std::iter::repeat_with(|| turn_share(&mut left)).take(4).collect();
+    assert!(shares.iter().all(|s| s.0.abs() <= TURN_STEP && s.1.abs() <= TURN_STEP));
+    let sum = shares.iter().fold((0.0, 0.0), |a, s| (a.0 + s.0, a.1 + s.1));
+    assert!((sum.0 - 0.25f32).abs() < 1e-6 && (sum.1 + 0.04f32).abs() < 1e-6);
+    assert_eq!(left, (0.0, 0.0));
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted

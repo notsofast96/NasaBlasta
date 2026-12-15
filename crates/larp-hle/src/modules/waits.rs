@@ -35,7 +35,108 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         pacer();
     }
     // SAFETY: plain wait.
+    let from = if larp_gpu::waitlog::active() { larp_gpu::waitlog::now() } else { 0 };
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
+    larp_gpu::waitlog::note("sleep", place, from);
+}
+
+/// The title's other waits and wakes, kept for `LARP_WAITLOG`.
+mod logged {
+    use super::*;
+    use larp_gpu::waitlog::{active, note, now, wakes};
+    use windows_sys::Win32::System::Threading as host;
+    use windows_sys::Win32::System::Threading::{CRITICAL_SECTION, SRWLOCK};
+
+    extern "system" fn SetEvent(event: HANDLE) -> i32 {
+        wakes(event as usize);
+        // SAFETY: the title's call, passed on (as are all below).
+        unsafe { host::SetEvent(event) }
+    }
+    extern "system" fn ReleaseSemaphore(semaphore: HANDLE, count: i32, before: *mut i32) -> i32 {
+        wakes(semaphore as usize);
+        unsafe { host::ReleaseSemaphore(semaphore, count, before) }
+    }
+    extern "system" fn ReleaseMutex(mutex: HANDLE) -> i32 {
+        wakes(mutex as usize);
+        unsafe { host::ReleaseMutex(mutex) }
+    }
+    extern "system" fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32 {
+        let from = now();
+        let result = unsafe { host::WaitForSingleObject(handle, ms) };
+        note(if result == WAIT_TIMEOUT { "timeout" } else { "wait" }, handle as usize, from);
+        result
+    }
+    extern "system" fn WaitForSingleObjectEx(handle: HANDLE, ms: u32, alertable: i32) -> u32 {
+        let from = now();
+        let result = unsafe { host::WaitForSingleObjectEx(handle, ms, alertable) };
+        note(if result == WAIT_TIMEOUT { "timeout" } else { "wait" }, handle as usize, from);
+        result
+    }
+    extern "system" fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, all: i32, ms: u32) -> u32 {
+        let from = now();
+        let result = unsafe { host::WaitForMultipleObjects(count, handles, all, ms) };
+        if active() {
+            // (Waiting for all: the last is as good as any.)
+            let which = if all != 0 { count.wrapping_sub(1) } else { result };
+            let object = if which < count { unsafe { *handles.add(which as usize) as usize } } else { 0 };
+            note(if result == WAIT_TIMEOUT { "timeout" } else { "wait" }, object, from);
+        }
+        result
+    }
+    extern "system" fn EnterCriticalSection(section: *mut CRITICAL_SECTION) {
+        if !active() {
+            return unsafe { host::EnterCriticalSection(section) };
+        }
+        if unsafe { host::TryEnterCriticalSection(section) } == 0 {
+            let from = now();
+            unsafe { host::EnterCriticalSection(section) };
+            note("lock", section as usize, from);
+        }
+    }
+    extern "system" fn LeaveCriticalSection(section: *mut CRITICAL_SECTION) {
+        if active() {
+            // SAFETY: the section this thread holds: its count of those that
+            // wait, and how often it is entered.
+            let (waiting, entered) = unsafe { (*section.cast::<i32>().add(2), *section.cast::<i32>().add(3)) };
+            if waiting > 0 && entered == 1 {
+                wakes(section as usize);
+            }
+        }
+        unsafe { host::LeaveCriticalSection(section) }
+    }
+    extern "system" fn AcquireSRWLockExclusive(lock: *mut SRWLOCK) {
+        if !active() {
+            return unsafe { host::AcquireSRWLockExclusive(lock) };
+        }
+        if !unsafe { host::TryAcquireSRWLockExclusive(lock) } {
+            let from = now();
+            unsafe { host::AcquireSRWLockExclusive(lock) };
+            note("lock", lock as usize, from);
+        }
+    }
+    extern "system" fn ReleaseSRWLockExclusive(lock: *mut SRWLOCK) {
+        // (Wine's lock: the count of exclusive waiters is its first half.)
+        // SAFETY: the lock this thread holds.
+        if active() && unsafe { *lock.cast::<u16>() } != 0 {
+            wakes(lock as usize);
+        }
+        unsafe { host::ReleaseSRWLockExclusive(lock) }
+    }
+
+    pub(super) fn exports() -> Vec<crate::HleExport> {
+        vec![
+            hle_export!(SetEvent),
+            hle_export!(ReleaseSemaphore),
+            hle_export!(ReleaseMutex),
+            hle_export!(WaitForSingleObject),
+            hle_export!(WaitForSingleObjectEx),
+            hle_export!(WaitForMultipleObjects),
+            hle_export!(EnterCriticalSection),
+            hle_export!(LeaveCriticalSection),
+            hle_export!(AcquireSRWLockExclusive),
+            hle_export!(ReleaseSRWLockExclusive),
+        ]
+    }
 }
 
 thread_local! {
@@ -226,7 +327,9 @@ pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if larp_gpu::waitlog::on() {
+        exports.extend(logged::exports());
+    } else if wait_spin_us() != 0 {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }

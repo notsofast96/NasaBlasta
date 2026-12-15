@@ -4096,6 +4096,7 @@ mod tests {
             quad_lists: OnceLock::new(),
             ambient: None,
             cull: false,
+            name: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4560,6 +4561,7 @@ mod tests {
             quad_lists: OnceLock::new(),
             ambient: None,
             cull: false,
+            name: None,
         })
     }
 

@@ -153,6 +153,9 @@ const V_MIN: u32 = 0x0F;
 const V_MAX: u32 = 0x10;
 const V_FRACT: u32 = 0x20;
 const V_MED3: u32 = 0x157;
+const V_CVT_F16: u32 = 0x0A;
+const V_ADD_F16: u32 = 0x32;
+const V_CVT_PKRTZ: u32 = 0x2F;
 
 fn with_rdna(bits: Option<u32>, body: &[u32]) -> Vec<u8> {
     lower::TEST_RDNA.set(bits);
@@ -226,7 +229,7 @@ impl Drop for ResetGating {
 
 #[test]
 fn rdna_forms_are_written_for_an_rdna_host_alone() {
-    let bodies: [(&str, Vec<u32>, u32); 7] = [
+    let bodies: [(&str, Vec<u32>, u32); 10] = [
         ("max", vec![vop2(V_MAX, V2, 4)], rdna::MAX_MIN),
         ("min", vec![vop2(V_MIN, V2, 4)], rdna::MAX_MIN),
         ("med3 0 1", vop3(V_MED3, V2, ZERO, ONE).to_vec(), rdna::MED3),
@@ -234,6 +237,9 @@ fn rdna_forms_are_written_for_an_rdna_host_alone() {
         ("med3 1 -1", vop3(V_MED3, ONE, MINUS_ONE, V2).to_vec(), rdna::MED3),
         ("fract", vec![vop1(V_FRACT)], rdna::FRACT),
         ("mul_legacy", vec![vop2(V_MUL_LEGACY, V2, 4)], rdna::LEGACY),
+        ("cvt_f16", vec![vop1(V_CVT_F16)], rdna::F16),
+        ("add_f16", vec![vop2(V_ADD_F16, V2, 4)], rdna::F16),
+        ("cvt_pkrtz", vec![vop2(V_CVT_PKRTZ, V2, 4)], rdna::F16),
     ];
     for (name, body, bit) in bodies {
         let other = with_rdna(None, &body);
@@ -304,6 +310,23 @@ fn rdna_legacy_products_that_are_plain_are_written_plain() {
     differ(&by_zero(V_MUL_LEGACY), &by_zero(V_MUL), "by 0.0");
 }
 
+/// Native 16-bit types are declared by the programs that use them, and by no other.
+#[test]
+fn native_16_bit_types_are_declared_where_used() {
+    let declared = |dxil: &[u8]| {
+        let c = Container::parse(dxil).unwrap();
+        let sfi0 = c.part(FourCC(*b"SFI0")).expect("feature flags");
+        u64::from_le_bytes(sfi0.data[..8].try_into().unwrap()) & 0x4_0000 != 0
+    };
+    let all = Some(rdna::ALL);
+    assert!(declared(&with_rdna(all, &[vop1(V_CVT_F16)])), "to nearest even: a native half");
+    assert!(!declared(&with_rdna(all, &[vop2(V_CVT_PKRTZ, V2, 4)])), "toward zero: legacyF32ToF16");
+    assert!(!declared(&with_rdna(all, &[vop2(V_MAX, V2, 4)])), "no half");
+    // The conversion's result is overwritten: the clean-up drops it, and the declaration.
+    assert!(!declared(&with_rdna(all, &[vop1(V_CVT_F16), vop2(V_MAX, V4, 4)])), "an unused half");
+    assert!(!declared(&with_rdna(Some(0), &[vop1(V_CVT_F16)])), "spelled out on the bits");
+}
+
 #[test]
 fn rdna_float_switch_values() {
     let parse = |v: Option<&str>| super::parse_set(v, rdna::ALL, rdna::ALL);
@@ -313,7 +336,7 @@ fn rdna_float_switch_values() {
     assert_eq!(parse(Some("0xA")), rdna::LEGACY | rdna::FRACT);
     assert_eq!(parse(Some("255")), rdna::ALL);
     assert_eq!(parse(Some("on")), rdna::ALL);
-    assert_eq!(rdna::ALL, rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::FRACT);
+    assert_eq!(rdna::ALL, rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::FRACT | rdna::F16);
 }
 
 fn looped_pixel() -> Vec<u32> {

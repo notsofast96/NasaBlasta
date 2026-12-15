@@ -151,6 +151,34 @@ fn execute_own_active_guard_defers_retire_until_submission_finishes() {
     assert!(unwound.load(Ordering::SeqCst));
 }
 
+/// A split submission (`sendprep`) holds one registration across its groups:
+/// with the first group already finished, what is retired before the next one
+/// starts still waits for the last (tic-7f0c).
+#[test]
+fn split_submission_window_defers_retire_between_groups() {
+    let _state = StateGuard::enter(40, 40);
+    let retired = Arc::new(AtomicBool::new(false));
+    let window = enter_submit_guard();
+
+    assert_eq!(enter_submit_guard().advance_started(), 41);
+    FINISHED.store(41, Ordering::SeqCst);
+    bury(41);
+
+    assert!(try_enter_idle_retire_gate().is_none());
+    retire(FlagOnDrop(retired.clone()));
+    assert!(!retired.load(Ordering::SeqCst));
+
+    assert_eq!(enter_submit_guard().advance_started(), 42);
+    drop(window);
+    assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+    bury(41);
+    assert!(!retired.load(Ordering::SeqCst));
+
+    FINISHED.store(42, Ordering::SeqCst);
+    bury(42);
+    assert!(retired.load(Ordering::SeqCst));
+}
+
 #[test]
 fn execute_own_active_guard_concurrent_retire_in_pre_started_window() {
     let _state = StateGuard::enter(20, 20);
