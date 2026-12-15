@@ -210,7 +210,7 @@ if [[ "$GPU_VENDOR" == "nvidia" ]]; then
   if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
     cat <<EOF
 note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
-NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
+NVIDIA DLSS upscaling needs nvngx_dlss.dll, which is not included with the drivers or larp.
 Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
 EOF
   fi

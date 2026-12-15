@@ -18,7 +18,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "cpp", "h", "def", "views", "interface", "ini", "ftl",
+    "py", "c", "cpp", "h", "def", "views", "interface", "ini", "ftl", "jsonl",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -27,6 +27,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".larp-root",
     ".victory-root",
     "pre-commit",
+    "config.example.env",
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
