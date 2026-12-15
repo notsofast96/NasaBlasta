@@ -1155,7 +1155,13 @@ mod gpu {
     #[test]
     fn host_f16_rounding_is_the_consoles_on_radv() {
         use super::super::rdna;
-        let Ok(host) = device(false) else { panic!("no SM 6.6 device") };
+        let host = match device(false) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); skipped");
+                return;
+            }
+        };
         // SAFETY: plain queries of a live device.
         let name = unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
