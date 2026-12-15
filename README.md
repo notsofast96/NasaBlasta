@@ -2,6 +2,12 @@
 
 **MiniXS** is an open-source, clean-room Windows D3D12 compatibility runtime built on [`larpcity/larp`](https://github.com/larpcity/larp) (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), tuned for **lowest RAM/VRAM usage**, **highest sustained FPS**, and **smoothest 1% lows** across 8 GB–16 GB GPUs without cutting corners on stability or correctness.
 
+> **About this fork: Linux and AMD first.** This fork of MiniXS focuses on **Linux (Proton, Mesa RADV) with AMD Radeon cards**, a combination the upstream project rarely tests. It is developed and tested on Fedora with RDNA 4 (Navi 48) cards.
+>
+> - **Added here:** a Linux harness in `linux/` (build, run, unattended benchmarks, profiling with GPU telemetry; start from `linux/config.example.env`), GPU time per pass and per group of the title's work, an in-game dev console (`~`) to switch groups off or coarser and save profiles, picture switches (depth of field, heat shimmer), and a research log in `research/FINDINGS.md`.
+> - **Windows:** `MiniXS.exe` still builds the usual way (`cargo build --release --locked --bin MiniXS`) and the in-game features work there, but the `linux/` scripts and RADV-specific switches do not, and nothing here is tested on Windows or NVIDIA.
+> - **Upstream:** [Androtim/MiniXS](https://github.com/Androtim/MiniXS). The launcher and community links below are upstream's; please report problems with this fork here, not there.
+
 - **Main Repository:** [github.com/Androtim/MiniXS](https://github.com/Androtim/MiniXS)
 - **GUI Launcher:** [github.com/Androtim/MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher) ([Latest Release](https://github.com/Androtim/MiniXS-Launcher/releases/latest))
 - **Community & Support:** [fluxer.gg/uEV5HznW](https://fluxer.gg/uEV5HznW) — hardware telemetry, tester feedback, and setup help
